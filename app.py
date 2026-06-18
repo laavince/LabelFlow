@@ -209,6 +209,8 @@ def extract_flipkart_sku_qty(text, page=None):
                 words_left = left.split()
                 if words_left and words_left[0].isdigit():
                     sku = " ".join(words_left[1:]).strip()
+                    if not sku:
+                        continue
                     
                     qty = None
                     right = parts[1].strip()
@@ -371,20 +373,27 @@ def process_amazon_pdf(file_path, all_processed_labels, pick_list, warnings, fil
     for page_idx in range(len(doc)):
         page = doc[page_idx]
         text = page.get_text()
-        
         text_lower = text.lower()
+        
+        # Check invoice keywords first to be precise
+        is_invoice = any(kw in text_lower for kw in ['tax invoice', 'sold by :', 'billing address :', 'retail invoice', 'triplicate for', 'bill of supply', 'cash memo'])
+        
+        # Check label keywords
+        is_label = any(kw in text_lower for kw in ['ship to:', 'ship from:', 'delivery station', 'sortzone', 'postage', 'shipment wt'])
+        
         page_type = 'unknown'
-        if "tax invoice" in text_lower or "sold by :" in text_lower or "billing address :" in text_lower or "retail invoice" in text_lower or "triplicate for" in text_lower:
+        if is_invoice:
             page_type = 'invoice'
-        elif "ship to:" in text_lower or "ship from:" in text_lower or "delivery station" in text_lower or "sortzone" in text_lower or "postage" in text_lower or "shipment wt" in text_lower:
+        elif is_label:
             page_type = 'label'
         else:
+            # Fallback based on text length
             if len(text) < 700:
                 page_type = 'label'
             else:
                 page_type = 'invoice'
                 
-        # Extract Order ID
+        # Extract 17-digit Order ID
         order_id = None
         order_id_match = re.search(r'\d{3}-\d{7}-\d{7}', text)
         if order_id_match:
@@ -397,88 +406,67 @@ def process_amazon_pdf(file_path, all_processed_labels, pick_list, warnings, fil
             'text': text
         })
         
-    pairs = []
-    paired_indices = set()
-    
-    # Step 1: Pair by Order ID first (if present)
-    invoices_by_order = {}
-    labels_by_order = {}
-    
-    for p in pages_info:
-        if p['order_id']:
-            if p['type'] == 'invoice':
-                invoices_by_order.setdefault(p['order_id'], []).append(p)
+    # 2. Sequential Grouping
+    # Determine pattern: Label-first or Invoice-first
+    label_first = True
+    if pages_info and pages_info[0]['type'] == 'invoice':
+        label_first = False
+        
+    seq_groups = []
+    if label_first:
+        current_group = None
+        for p in pages_info:
+            if p['type'] == 'label':
+                if current_group:
+                    seq_groups.append(current_group)
+                current_group = {'label_idx': p['index'], 'invoice_indices': []}
             else:
-                labels_by_order.setdefault(p['order_id'], []).append(p)
-                
-    for order_id in set(list(invoices_by_order.keys()) + list(labels_by_order.keys())):
-        invs = invoices_by_order.get(order_id, [])
-        lbls = labels_by_order.get(order_id, [])
-        
-        if len(invs) == 1 and len(lbls) == 1:
-            pairs.append({
-                'label_idx': lbls[0]['index'],
-                'invoice_idx': invs[0]['index'],
-                'order_id': order_id,
-                'label_text': lbls[0]['text'],
-                'invoice_text': invs[0]['text']
-            })
-            paired_indices.add(lbls[0]['index'])
-            paired_indices.add(invs[0]['index'])
+                if current_group:
+                    current_group['invoice_indices'].append(p['index'])
+        if current_group:
+            seq_groups.append(current_group)
+    else:
+        current_group = {'label_idx': None, 'invoice_indices': []}
+        for p in pages_info:
+            if p['type'] == 'invoice':
+                if current_group['label_idx'] is not None:
+                    seq_groups.append(current_group)
+                    current_group = {'label_idx': None, 'invoice_indices': [p['index']]}
+                else:
+                    current_group['invoice_indices'].append(p['index'])
+            else:
+                current_group['label_idx'] = p['index']
+        if current_group['label_idx'] is not None or current_group['invoice_indices']:
+            seq_groups.append(current_group)
             
-    # Step 2: Sequential pairing for remaining adjacent pages
-    i = 0
-    while i < len(pages_info) - 1:
-        p_curr = pages_info[i]
-        p_next = pages_info[i+1]
-        
-        if p_curr['index'] not in paired_indices and p_next['index'] not in paired_indices:
-            if p_curr['type'] == 'label' and p_next['type'] == 'invoice':
-                order_id = p_next['order_id'] or p_curr['order_id']
-                pairs.append({
-                    'label_idx': p_curr['index'],
-                    'invoice_idx': p_next['index'],
-                    'order_id': order_id,
-                    'label_text': p_curr['text'],
-                    'invoice_text': p_next['text']
-                })
-                paired_indices.add(p_curr['index'])
-                paired_indices.add(p_next['index'])
-                i += 2
-                continue
-            elif p_curr['type'] == 'invoice' and p_next['type'] == 'label':
-                order_id = p_curr['order_id'] or p_next['order_id']
-                pairs.append({
-                    'label_idx': p_next['index'],
-                    'invoice_idx': p_curr['index'],
-                    'order_id': order_id,
-                    'label_text': p_next['text'],
-                    'invoice_text': p_curr['text']
-                })
-                paired_indices.add(p_curr['index'])
-                paired_indices.add(p_next['index'])
-                i += 2
-                continue
-        i += 1
-        
-    # Step 3: Fallback sequential pairing for any leftover unpaired pages
-    unpaired_labels = [p for p in pages_info if p['index'] not in paired_indices and p['type'] == 'label']
-    unpaired_invoices = [p for p in pages_info if p['index'] not in paired_indices and p['type'] == 'invoice']
-    
-    while unpaired_labels and unpaired_invoices:
-        lbl = unpaired_labels.pop(0)
-        inv = unpaired_invoices.pop(0)
-        order_id = inv['order_id'] or lbl['order_id']
-        pairs.append({
-            'label_idx': lbl['index'],
-            'invoice_idx': inv['index'],
-            'order_id': order_id,
-            'label_text': lbl['text'],
-            'invoice_text': inv['text']
-        })
-        paired_indices.add(lbl['index'])
-        paired_indices.add(inv['index'])
-        
+    # Convert sequential groups to final pairs map
+    final_pairs = {} # label_idx -> list of invoice_indices
+    for g in seq_groups:
+        if g['label_idx'] is not None and g['invoice_indices']:
+            final_pairs[g['label_idx']] = g['invoice_indices']
+            
+    # 3. Direct Order ID Matching Override
+    # Find all invoice pages with order IDs
+    invoice_by_order = {}
+    for p in pages_info:
+        if p['type'] == 'invoice' and p['order_id']:
+            invoice_by_order.setdefault(p['order_id'], []).append(p['index'])
+            
+    # Match labels with invoices by Order ID
+    for p in pages_info:
+        if p['type'] == 'label' and p['order_id']:
+            order_id = p['order_id']
+            if order_id in invoice_by_order:
+                # Override sequential grouping with precise Order ID match
+                final_pairs[p['index']] = invoice_by_order[order_id]
+                
+    # 4. Track paired indices to generate warnings for unpaired pages
+    paired_indices = set()
+    for lbl_idx, inv_indices in final_pairs.items():
+        paired_indices.add(lbl_idx)
+        for idx in inv_indices:
+            paired_indices.add(idx)
+            
     # Generate warnings for unpaired pages
     for p in pages_info:
         if p['index'] not in paired_indices:
@@ -489,14 +477,21 @@ def process_amazon_pdf(file_path, all_processed_labels, pick_list, warnings, fil
                 "details": f"Could not match this {p['type']} page with a corresponding label/invoice pair."
             })
             
-    # Process paired labels and invoices
-    for pair in pairs:
-        lbl_idx = pair['label_idx']
-        inv_text = pair['invoice_text']
-        order_id = pair['order_id']
+    # 5. Process paired labels and invoices
+    for lbl_idx, inv_indices in sorted(final_pairs.items()):
+        # Concatenate text from all paired invoice pages in this group
+        combined_inv_text = "\n".join([pages_info[idx]['text'] for idx in inv_indices])
         
-        # Extract items (SKU, Qty) from matching invoice
-        skus_extracted = extract_amazon_sku_qty_from_invoice(inv_text)
+        # Find order ID from invoices if not present on label
+        order_id = pages_info[lbl_idx]['order_id']
+        if not order_id:
+            for idx in inv_indices:
+                if pages_info[idx]['order_id']:
+                    order_id = pages_info[idx]['order_id']
+                    break
+                    
+        # Extract items (SKU, Qty) from combined invoice text
+        skus_extracted = extract_amazon_sku_qty_from_invoice(combined_inv_text)
         
         # Fallback warning if no SKU extracted
         if not skus_extracted:
@@ -504,7 +499,7 @@ def process_amazon_pdf(file_path, all_processed_labels, pick_list, warnings, fil
             warnings.append({
                 "file": f"{filename} ({label_desc})",
                 "error": "SKU Missing",
-                "details": "Could not identify SKU from invoice page."
+                "details": "Could not identify SKU from invoice page(s)."
             })
             
         # Create new 4x6 page

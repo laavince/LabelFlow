@@ -749,5 +749,6 @@ def download_picklist():
     return "Pick List PDF not found. Please upload and process files first.", 404
 
 if __name__ == '__main__':
-    # Run server locally on port 5000
-    app.run(debug=True, port=5000)
+    # Bind to PORT env var or fallback to 5000 for local development
+    port = int(os.environ.get("PORT", 5000))
+    app.run(host="0.0.0.0", port=port, debug=False)
